@@ -1236,6 +1236,24 @@ export function validateSingleReviewRow(
       // Remove mode: informational scope parsing (not blocking)
       if (normalizeText(trimmedScope) === 'all') {
         manageAllDepartments = true;
+      } else if (trimmedScope) {
+        const rawTokens = trimmedScope
+          .split(/[;,]/)
+          .map((t) => cleanCellString(t))
+          .filter(Boolean);
+        const seenIds = new Set<number>();
+        for (const token of rawTokens) {
+          const dept = deptByNorm.get(normalizeText(token));
+          if (dept) {
+            if (!seenIds.has(dept.id)) {
+              seenIds.add(dept.id);
+              resolvedDepartmentIds.push(dept.id);
+              resolvedDepartmentNames.push(dept.name);
+            }
+          } else {
+            unknownDepartments.push(token);
+          }
+        }
       }
     }
   }
@@ -1243,7 +1261,7 @@ export function validateSingleReviewRow(
   return {
     ...row,
     accessLevelName: matchedRole ? matchedRole.name : trimmedRole,
-    departmentsInput: trimmedScope,
+    departmentsInput: row.departmentsInput ?? '',
     roleId: matchedRole ? matchedRole.id : null,
     manageAllDepartments,
     resolvedDepartmentIds,

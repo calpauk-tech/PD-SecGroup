@@ -445,7 +445,7 @@ export const ReviewTable: React.FC<{
                   </th>
                 )}
                 <th className="p-3 font-semibold text-gray-700 min-w-[210px]">Access Level</th>
-                <th className="p-3 font-semibold text-gray-700 min-w-[250px]">
+                <th className="p-3 font-semibold text-gray-700 min-w-[260px]">
                   All or Specific Departments
                 </th>
                 <th className="p-3 font-semibold text-gray-700 w-[105px] text-center">
@@ -454,14 +454,13 @@ export const ReviewTable: React.FC<{
                 <th className="p-3 font-semibold text-gray-700 w-[125px] text-center">
                   Only Primary Members
                 </th>
-                <th className="p-3 font-semibold text-gray-700 min-w-[210px]">Status</th>
+                <th className="p-3 font-semibold text-gray-700 min-w-[260px]">Status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
               {filteredRows.map((row) => {
                 const hasErrors = row.included && !row.isBlankAction && row.validationErrors.length > 0;
                 const hasWarnings = row.included && !row.isBlankAction && row.warnings.length > 0;
-                const isActionable = row.included && !row.isBlankAction && !hasErrors;
 
                 return (
                   <tr
@@ -632,37 +631,80 @@ export const ReviewTable: React.FC<{
                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200">
                           {mode === 'assign' ? 'No update (blank)' : 'Keep (not marked)'}
                         </span>
-                      ) : hasErrors ? (
-                        <div className="space-y-1">
-                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-800">
-                            Needs Fix
-                          </span>
-                          {row.validationErrors.map((err, i) => (
-                            <p key={i} className="text-xs text-red-700 leading-snug">
-                              • {err}
-                            </p>
-                          ))}
-                        </div>
                       ) : (
-                        <div className="space-y-1">
-                          <span
-                            className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold ${
-                              mode === 'assign'
-                                ? 'bg-green-100 text-green-800'
-                                : 'bg-red-100 text-red-800'
-                            }`}
-                          >
-                            {mode === 'assign' ? 'Ready to Assign' : 'Ready to Remove'}
-                          </span>
-                          {isActionable && mode === 'assign' && (
-                            <p className="text-[11px] text-gray-500">
-                              {row.manageAllDepartments
-                                ? 'All departments (no basedOnPrimary)'
-                                : `${row.resolvedDepartmentNames.length} dept(s) • ${
-                                    row.onlyPrimaryMembers ? 'Only Primary' : 'All Members'
-                                  }`}
+                        <div className="space-y-1.5">
+                          <div>
+                            {hasErrors ? (
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-800">
+                                Needs Fix
+                              </span>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                                  mode === 'assign'
+                                    ? 'bg-green-100 text-green-800'
+                                    : 'bg-red-100 text-red-800'
+                                }`}
+                              >
+                                {mode === 'assign' ? 'Ready to Assign' : 'Ready to Remove'}
+                              </span>
+                            )}
+                          </div>
+
+                          {hasErrors &&
+                            row.validationErrors.map((err, i) => (
+                              <p key={i} className="text-xs text-red-700 leading-snug">
+                                • {err}
+                              </p>
+                            ))}
+
+                          {/* Dynamic Department Scope Preview */}
+                          {row.manageAllDepartments ? (
+                            <p className="text-[11px] text-gray-600">
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 font-medium">
+                                All departments
+                              </span>
+                              {mode === 'assign' && (
+                                <span className="text-gray-400 ml-1">(no basedOnPrimary)</span>
+                              )}
                             </p>
+                          ) : (row.resolvedDepartmentNames.length > 0 ||
+                              row.unknownDepartments.length > 0) && (
+                            <div className="space-y-1">
+                              {mode === 'assign' && (
+                                <p className="text-[11px] text-gray-500">
+                                  {row.resolvedDepartmentNames.length} dept
+                                  {row.resolvedDepartmentNames.length === 1 ? '' : 's'}
+                                  {row.onlyPrimaryMembers && !row.allMembers
+                                    ? ' • Only Primary'
+                                    : row.allMembers && !row.onlyPrimaryMembers
+                                    ? ' • All Members'
+                                    : ''}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap gap-1">
+                                {row.resolvedDepartmentNames.map((deptName) => (
+                                  <span
+                                    key={deptName}
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200"
+                                  >
+                                    {deptName}
+                                  </span>
+                                ))}
+                                {mode === 'assign' &&
+                                  row.unknownDepartments.map((unk, idx) => (
+                                    <span
+                                      key={`${unk}-${idx}`}
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium bg-red-50 text-red-700 border border-red-200"
+                                      title="Department name not found in Planday"
+                                    >
+                                      ? {unk}
+                                    </span>
+                                  ))}
+                              </div>
+                            </div>
                           )}
+
                           {hasWarnings &&
                             row.warnings.map((w, i) => (
                               <p key={i} className="text-[11px] text-amber-700 leading-snug">
