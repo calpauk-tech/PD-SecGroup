@@ -573,35 +573,99 @@ export async function parseUploadedExcel(file: File): Promise<ParsedExcelFile> {
   const arrayBuffer = await file.arrayBuffer();
   const wb = XLSX.read(arrayBuffer, { type: 'array' });
 
-  // Pick the first data sheet (skipping 'Instructions')
-  const preferredSheet =
-    wb.SheetNames.find((n) => normalizeText(n) === 'access levels') ||
-    wb.SheetNames.find((n) => normalizeText(n) === 'remove access levels') ||
-    wb.SheetNames.find((n) => !normalizeText(n).includes('instruction')) ||
-    wb.SheetNames[0];
+  // Always read data from the first sheet only
+  const firstSheetName = wb.SheetNames[0];
+  const ws = firstSheetName ? wb.Sheets[firstSheetName] : undefined;
 
-  const ws = wb.Sheets[preferredSheet];
-  if (!ws || !ws['!ref']) {
+  if (!ws) {
     return {
       rows: [],
       headers: [],
       skippedHiddenRowsCount: 0,
       detectedTemplateMode: null,
-      sheetName: preferredSheet || '',
+      sheetName: firstSheetName || '',
     };
   }
 
-  const range = XLSX.utils.decode_range(ws['!ref']);
+  // Determine the full worksheet bounds from both !ref and actual populated cell keys
+  // so no columns or rows are ever missed even if !ref is stale or narrow.
+  let minR = Number.POSITIVE_INFINITY;
+  let maxR = -1;
+  let minC = Number.POSITIVE_INFINITY;
+  let maxC = -1;
+
+  if (ws['!ref']) {
+    const refRange = XLSX.utils.decode_range(ws['!ref']);
+    minR = refRange.s.r;
+    maxR = refRange.e.r;
+    minC = refRange.s.c;
+    maxC = refRange.e.c;
+  }
+
+  for (const key of Object.keys(ws)) {
+    if (key.startsWith('!')) continue;
+    const cell = ws[key];
+    if (!cell || (cell.v === undefined && cell.w === undefined)) continue;
+    try {
+      const addr = XLSX.utils.decode_cell(key);
+      if (addr.r < minR) minR = addr.r;
+      if (addr.r > maxR) maxR = addr.r;
+      if (addr.c < minC) minC = addr.c;
+      if (addr.c > maxC) maxC = addr.c;
+    } catch {
+      // Ignore non-cell keys
+    }
+  }
+
+  if (maxR < 0 || maxC < 0 || !isFinite(minR) || !isFinite(minC)) {
+    return {
+      rows: [],
+      headers: [],
+      skippedHiddenRowsCount: 0,
+      detectedTemplateMode: null,
+      sheetName: firstSheetName,
+    };
+  }
+
   const rowsMeta = ws['!rows'] || [];
 
-  // Read header row (first non-empty visible row)
-  let headerRowIdx = range.s.r;
+  const getCellHeaderText = (cell: any): string => {
+    if (!cell) return '';
+    const vText = cell.v !== undefined && cell.v !== null ? cleanCellString(cell.v) : '';
+    if (vText) return vText;
+    return cell.w !== undefined && cell.w !== null ? cleanCellString(cell.w) : '';
+  };
+
+  // Find the first non-empty visible row to use as the header row
+  let headerRowIdx = -1;
+  for (let r = minR; r <= maxR; r++) {
+    if (rowsMeta[r]?.hidden) continue;
+    for (let c = minC; c <= maxC; c++) {
+      const cell = ws[XLSX.utils.encode_cell({ r, c })];
+      if (getCellHeaderText(cell) !== '') {
+        headerRowIdx = r;
+        break;
+      }
+    }
+    if (headerRowIdx !== -1) break;
+  }
+
+  if (headerRowIdx === -1) {
+    return {
+      rows: [],
+      headers: [],
+      skippedHiddenRowsCount: 0,
+      detectedTemplateMode: null,
+      sheetName: firstSheetName,
+    };
+  }
+
   const headers: string[] = [];
   const headerColIndices: number[] = [];
 
-  for (let c = range.s.c; c <= range.e.c; c++) {
+  for (let c = minC; c <= maxC; c++) {
     const cell = ws[XLSX.utils.encode_cell({ r: headerRowIdx, c })];
-    const text = cleanCellString(cell?.v);
+    const text = getCellHeaderText(cell);
     if (text) {
       // Deduplicate identical headers cleanly
       let uniqueHeader = text;
@@ -617,7 +681,7 @@ export async function parseUploadedExcel(file: File): Promise<ParsedExcelFile> {
   const rows: Record<string, any>[] = [];
   let skippedHiddenRowsCount = 0;
 
-  for (let r = headerRowIdx + 1; r <= range.e.r; r++) {
+  for (let r = headerRowIdx + 1; r <= maxR; r++) {
     const rowObj: Record<string, any> = {};
     const rawObj: Record<string, string> = {};
     let hasAnyValue = false;
@@ -664,7 +728,7 @@ export async function parseUploadedExcel(file: File): Promise<ParsedExcelFile> {
     headers,
     skippedHiddenRowsCount,
     detectedTemplateMode,
-    sheetName: preferredSheet,
+    sheetName: firstSheetName,
   };
 }
 
