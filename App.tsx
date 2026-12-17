@@ -27,6 +27,7 @@ import {
   validateAndAuthenticate,
 } from './services/plandayService';
 import {
+  ALL_DEPARTMENTS_SENTINEL,
   COL_ACCESS_LEVEL,
   COL_ALL_MEMBERS,
   COL_ALL_OR_SPECIFIC_DEPTS,
@@ -35,6 +36,7 @@ import {
   COL_ONLY_PRIMARY_MEMBERS,
   COL_PLANDAY_API_ID,
   COL_REMOVE_ACCESS_LEVEL,
+  analyzeUploadedValuesForMapping,
   buildAssignTemplateWorkbook,
   buildRemoveTemplateWorkbook,
   cleanCellString,
@@ -46,6 +48,8 @@ import {
   normalizeText,
   parseUploadedExcel,
   revalidateAllReviewRows,
+  splitRawDepartmentTokens,
+  type ValueMappingAnalysis,
 } from './utils/excelUtils';
 import {
   AlertIcon,
@@ -74,6 +78,7 @@ import {
   type IdentityMethod,
 } from './components/MappingSteps';
 import { ResultsSummary, ReviewTable } from './components/ReviewAndResults';
+import { ValueMapper, type ConfirmedValueMappings } from './components/ValueMapper';
 
 type AppStep =
   | 'auth'
@@ -83,6 +88,7 @@ type AppStep =
   | 'identity_method'
   | 'map_employees'
   | 'map_fields'
+  | 'map_values'
   | 'review'
   | 'processing'
   | 'summary';
@@ -91,7 +97,7 @@ const STEP_CONFIG = {
   labels: [
     { title: 'Authentication', subtitle: 'Connect to Planday' },
     { title: 'Configure', subtitle: 'Action & Template' },
-    { title: 'Upload', subtitle: 'Upload Excel file' },
+    { title: 'Upload', subtitle: 'Upload & Map' },
     { title: 'Review', subtitle: 'Check & Validate' },
     { title: 'Update Process', subtitle: 'Updating access levels' },
     { title: 'Results', subtitle: 'View results' },
@@ -109,6 +115,7 @@ const getStepIndex = (step: AppStep): number => {
     case 'identity_method':
     case 'map_employees':
     case 'map_fields':
+    case 'map_values':
       return 2;
     case 'review':
       return 3;
@@ -212,6 +219,9 @@ export default function App() {
   const [employeeMapping, setEmployeeMapping] = useState<Map<number, number | null>>(new Map());
   const [columnMapping, setColumnMapping] = useState<AccessLevelColumnMapping | null>(null);
   const [usedFastPath, setUsedFastPath] = useState(false);
+  const [valueMappingAnalysis, setValueMappingAnalysis] = useState<ValueMappingAnalysis | null>(null);
+  const [confirmedValueMappings, setConfirmedValueMappings] = useState<ConfirmedValueMappings | null>(null);
+  const [enteredValueMapper, setEnteredValueMapper] = useState(false);
 
   // Safeguard modals
   const [showHelpModal, setShowHelpModal] = useState(false);
@@ -324,6 +334,9 @@ export default function App() {
     setUploadedRows([]);
     setUploadedHeaders([]);
     setSkippedUnmappedEmployees([]);
+    setValueMappingAnalysis(null);
+    setConfirmedValueMappings(null);
+    setEnteredValueMapper(false);
     setError(null);
     setCurrentStep('auth');
   };
@@ -474,7 +487,8 @@ export default function App() {
       rows: Record<string, any>[],
       empMap: Map<number, number | null>,
       colMap: AccessLevelColumnMapping,
-      mode: OperationMode
+      mode: OperationMode,
+      valueMaps?: ConfirmedValueMappings | null
     ) => {
       if (!definitions) return;
 
@@ -491,7 +505,7 @@ export default function App() {
           const fallbackName =
             [rawRow[COL_FIRST_NAME], rawRow[COL_LAST_NAME]].filter(Boolean).join(' ') ||
             Object.entries(rawRow)
-              .filter(([k, v]) => k !== '__originalRowNumber__' && cleanCellString(v))
+              .filter(([k, v]) => k !== '__originalRowNumber__' && k !== '__raw__' && cleanCellString(v))
               .slice(0, 2)
               .map(([, v]) => cleanCellString(v))
               .join(' ') ||
@@ -508,18 +522,68 @@ export default function App() {
           return;
         }
 
-        const accessLevelName = colMap.accessLevelCol
+        const rawMap: Record<string, string> = rawRow.__raw__ || {};
+
+        // Resolve Access Level using ValueMapper results if available
+        let accessLevelName = colMap.accessLevelCol
           ? cleanCellString(rawRow[colMap.accessLevelCol])
           : '';
-        const departmentsInput = colMap.departmentsScopeCol
+        if (colMap.accessLevelCol && valueMaps?.accessLevels) {
+          const rawAL =
+            rawMap[colMap.accessLevelCol] !== undefined
+              ? rawMap[colMap.accessLevelCol]
+              : String(rawRow[colMap.accessLevelCol] ?? '');
+          const mappedAL = valueMaps.accessLevels[rawAL];
+          if (mappedAL) {
+            accessLevelName = mappedAL;
+          }
+        }
+
+        // Resolve Department Scope using ValueMapper results if available
+        let departmentsInput = colMap.departmentsScopeCol
           ? cleanCellString(rawRow[colMap.departmentsScopeCol])
           : '';
-        const allMembers = colMap.allMembersCol
+        let allMembers = colMap.allMembersCol
           ? isMarkedX(rawRow[colMap.allMembersCol])
           : false;
-        const onlyPrimaryMembers = colMap.onlyPrimaryMembersCol
+        let onlyPrimaryMembers = colMap.onlyPrimaryMembersCol
           ? isMarkedX(rawRow[colMap.onlyPrimaryMembersCol])
           : false;
+
+        if (mode === 'assign' && colMap.departmentsScopeCol && valueMaps?.departments) {
+          const rawScope =
+            rawMap[colMap.departmentsScopeCol] !== undefined
+              ? rawMap[colMap.departmentsScopeCol]
+              : String(rawRow[colMap.departmentsScopeCol] ?? '');
+          const tokens = splitRawDepartmentTokens(rawScope);
+          if (tokens.length > 0) {
+            let mappedToAll = false;
+            const resolvedTokens: string[] = [];
+            const seenNorm = new Set<string>();
+
+            for (const tok of tokens) {
+              const mapped = valueMaps.departments[tok];
+              if (mapped === ALL_DEPARTMENTS_SENTINEL) {
+                mappedToAll = true;
+                break;
+              }
+              const finalTok = mapped || cleanCellString(tok);
+              if (finalTok && !seenNorm.has(normalizeText(finalTok))) {
+                seenNorm.add(normalizeText(finalTok));
+                resolvedTokens.push(finalTok);
+              }
+            }
+
+            if (mappedToAll) {
+              departmentsInput = 'All';
+              allMembers = false;
+              onlyPrimaryMembers = false;
+            } else {
+              departmentsInput = resolvedTokens.join('; ');
+            }
+          }
+        }
+
         const removeMarked = colMap.removeFlagCol
           ? isMarkedX(rawRow[colMap.removeFlagCol])
           : false;
@@ -559,6 +623,31 @@ export default function App() {
       setCurrentStep('review');
     },
     [allEmployees, definitions]
+  );
+
+  // --- Helper: Analyze values & route to ValueMapper if any non-exact names exist ---
+  const proceedToValueMappingOrReview = useCallback(
+    (
+      rows: Record<string, any>[],
+      empMap: Map<number, number | null>,
+      colMap: AccessLevelColumnMapping,
+      mode: OperationMode,
+      forceOpen = false
+    ) => {
+      if (!definitions) return;
+      const analysis = analyzeUploadedValuesForMapping(rows, empMap, colMap, mode, definitions);
+      setValueMappingAnalysis(analysis);
+
+      if (forceOpen || analysis.needsReview) {
+        setEnteredValueMapper(true);
+        setCurrentStep('map_values');
+      } else {
+        setEnteredValueMapper(false);
+        setConfirmedValueMappings(null);
+        buildReviewRowsFromMapping(rows, empMap, colMap, mode, null);
+      }
+    },
+    [definitions, buildReviewRowsFromMapping]
   );
 
   // --- Name Discrepancy Helper ---
@@ -652,6 +741,7 @@ export default function App() {
           setInitialEmployeeMapping(autoMap);
           setEmployeeMapping(autoMap);
           setColumnMapping(templateColMap);
+          setConfirmedValueMappings(null);
           setUsedFastPath(true);
 
           const continueAfterCheck = () => {
@@ -659,7 +749,7 @@ export default function App() {
               // Let user fix unmapped rows first, then proceed
               setCurrentStep('map_employees');
             } else {
-              buildReviewRowsFromMapping(parsed.rows, autoMap, templateColMap, activeMode);
+              proceedToValueMappingOrReview(parsed.rows, autoMap, templateColMap, activeMode);
             }
           };
 
@@ -1124,6 +1214,9 @@ export default function App() {
     setSkippedUnmappedEmployees([]);
     setExecutionResults([]);
     setGeneratedWorkbook(null);
+    setValueMappingAnalysis(null);
+    setConfirmedValueMappings(null);
+    setEnteredValueMapper(false);
     setError(null);
     setCurrentStep('configure');
   };
@@ -1633,7 +1726,7 @@ export default function App() {
               onComplete={(finalMap) => {
                 setEmployeeMapping(finalMap);
                 if (usedFastPath && columnMapping) {
-                  buildReviewRowsFromMapping(uploadedRows, finalMap, columnMapping, operationMode);
+                  proceedToValueMappingOrReview(uploadedRows, finalMap, columnMapping, operationMode);
                 } else {
                   setCurrentStep('map_fields');
                 }
@@ -1654,10 +1747,32 @@ export default function App() {
               initialMapping={columnMapping || undefined}
               onComplete={(colMap) => {
                 setColumnMapping(colMap);
-                buildReviewRowsFromMapping(uploadedRows, employeeMapping, colMap, operationMode);
+                setConfirmedValueMappings(null);
+                proceedToValueMappingOrReview(uploadedRows, employeeMapping, colMap, operationMode);
               }}
               onBack={() => setCurrentStep('map_employees')}
               onShowHelp={() => setShowHelpModal(true)}
+            />
+          )}
+
+          {/* STEP 3d: ACCESS LEVEL & DEPARTMENT VALUE MAPPER */}
+          {currentStep === 'map_values' && definitions && valueMappingAnalysis && columnMapping && (
+            <ValueMapper
+              mode={operationMode}
+              analysis={valueMappingAnalysis}
+              definitions={definitions}
+              initialConfirmed={confirmedValueMappings}
+              onComplete={(confirmed) => {
+                setConfirmedValueMappings(confirmed);
+                buildReviewRowsFromMapping(
+                  uploadedRows,
+                  employeeMapping,
+                  columnMapping,
+                  operationMode,
+                  confirmed
+                );
+              }}
+              onBack={() => setCurrentStep(usedFastPath ? 'upload' : 'map_fields')}
             />
           )}
 
@@ -1671,7 +1786,18 @@ export default function App() {
               skippedHiddenRowsCount={skippedHiddenRowsCount}
               onUpdateRow={handleUpdateReviewRow}
               onToggleIncludeAll={handleToggleIncludeAll}
-              onBack={() => setCurrentStep(usedFastPath ? 'upload' : 'map_fields')}
+              onOpenValueMapper={
+                valueMappingAnalysis &&
+                (valueMappingAnalysis.accessLevelEntries.length > 0 ||
+                  valueMappingAnalysis.departmentEntries.length > 0)
+                  ? () => setCurrentStep('map_values')
+                  : undefined
+              }
+              onBack={() =>
+                setCurrentStep(
+                  enteredValueMapper ? 'map_values' : usedFastPath ? 'upload' : 'map_fields'
+                )
+              }
               onStartUpdate={() => setShowConfirmUpdateModal(true)}
             />
           )}

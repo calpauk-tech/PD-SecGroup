@@ -209,6 +209,7 @@ export const ReviewTable: React.FC<{
   onToggleIncludeAll: (included: boolean, visibleRowIds: string[]) => void;
   onBack: () => void;
   onStartUpdate: () => void;
+  onOpenValueMapper?: () => void;
 }> = ({
   mode,
   rows,
@@ -219,6 +220,7 @@ export const ReviewTable: React.FC<{
   onToggleIncludeAll,
   onBack,
   onStartUpdate,
+  onOpenValueMapper,
 }) => {
   const [search, setSearch] = useState('');
   const [filterTab, setFilterTab] = useState<'all' | 'actionable' | 'errors'>('all');
@@ -306,6 +308,15 @@ export const ReviewTable: React.FC<{
               : 'Review the access levels marked with "x" for removal. Uncheck any row you wish to keep.'}
           </p>
         </div>
+        {onOpenValueMapper && (
+          <button
+            type="button"
+            onClick={onOpenValueMapper}
+            className="text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-3.5 py-2 rounded-lg transition-colors shrink-0"
+          >
+            Map Access Level / Dept Names
+          </button>
+        )}
       </div>
 
       {/* Summary Banners */}

@@ -488,7 +488,7 @@ export const EmployeeMapper: React.FC<{
 
   const getRowSummary = (row: Record<string, any>) => {
     const entries = Object.entries(row)
-      .filter(([k, v]) => k !== '__originalRowNumber__' && cleanCellString(v) !== '')
+      .filter(([k, v]) => k !== '__originalRowNumber__' && k !== '__raw__' && cleanCellString(v) !== '')
       .slice(0, 4);
     return entries.map(([k, v]) => `${k}: ${v}`).join(' • ');
   };

@@ -619,14 +619,17 @@ export async function parseUploadedExcel(file: File): Promise<ParsedExcelFile> {
 
   for (let r = headerRowIdx + 1; r <= range.e.r; r++) {
     const rowObj: Record<string, any> = {};
+    const rawObj: Record<string, string> = {};
     let hasAnyValue = false;
 
     for (let i = 0; i < headers.length; i++) {
       const c = headerColIndices[i];
       const cell = ws[XLSX.utils.encode_cell({ r, c })];
       const val = cell ? (cell.w !== undefined && typeof cell.v === 'string' ? cell.v : cell.v) : '';
+      const rawStr = val === undefined || val === null ? '' : String(val);
       const cleaned = cleanCellString(val);
       rowObj[headers[i]] = cleaned;
+      rawObj[headers[i]] = rawStr;
       if (cleaned !== '') hasAnyValue = true;
     }
 
@@ -638,6 +641,7 @@ export async function parseUploadedExcel(file: File): Promise<ParsedExcelFile> {
     }
 
     rowObj.__originalRowNumber__ = r + 1; // 1-indexed Excel row number
+    rowObj.__raw__ = rawObj;
     rows.push(rowObj);
   }
 
@@ -661,6 +665,411 @@ export async function parseUploadedExcel(file: File): Promise<ParsedExcelFile> {
     skippedHiddenRowsCount,
     detectedTemplateMode,
     sheetName: preferredSheet,
+  };
+}
+
+// --- Fuzzy Value Mapping Engine (Access Levels & Departments) ---
+
+export const ALL_DEPARTMENTS_SENTINEL = '__ALL__';
+
+export interface ValueMappingEntry {
+  rawValue: string;
+  hasOuterSpaces: boolean;
+  rowCount: number;
+  sampleRows: number[];
+  suggestedValue: string; // Official Planday name, ALL_DEPARTMENTS_SENTINEL, or ''
+  matchType: 'exact' | 'auto' | 'none';
+  reason: string;
+  confidence: number;
+}
+
+export interface ValueMappingAnalysis {
+  accessLevelEntries: ValueMappingEntry[];
+  departmentEntries: ValueMappingEntry[];
+  hasNonExactAccessLevels: boolean;
+  hasNonExactDepartments: boolean;
+  needsReview: boolean;
+}
+
+const damerauLevenshtein = (aStr: string, bStr: string): number => {
+  const a = Array.from(aStr);
+  const b = Array.from(bStr);
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + cost
+      );
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        dp[i][j] = Math.min(dp[i][j], dp[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return dp[m][n];
+};
+
+const stripPunctuation = (s: string): string =>
+  normalizeText(s)
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const expandCommonAbbreviations = (s: string): string => {
+  const map: Record<string, string> = {
+    mgr: 'manager',
+    mngr: 'manager',
+    mgmt: 'management',
+    adm: 'admin',
+    admn: 'admin',
+    dept: 'department',
+    depts: 'departments',
+    dep: 'department',
+    acc: 'accountant',
+    acct: 'accountant',
+    sched: 'schedule',
+    sup: 'supervisor',
+    emp: 'employee',
+  };
+  return stripPunctuation(s)
+    .split(' ')
+    .map((tok) => map[tok] || tok)
+    .join(' ');
+};
+
+export function findBestFuzzyCandidate(
+  rawInput: string,
+  candidates: string[],
+  allowAllDepartmentsSentinel = false
+): {
+  suggestedValue: string;
+  matchType: 'exact' | 'auto' | 'none';
+  reason: string;
+  confidence: number;
+} {
+  const hasOuterSpaces = rawInput !== rawInput.trim();
+  const trimmed = cleanCellString(rawInput);
+
+  if (!trimmed) {
+    return { suggestedValue: '', matchType: 'none', reason: 'Empty value', confidence: 0 };
+  }
+
+  // Special handling for "All" in department scope
+  if (allowAllDepartmentsSentinel) {
+    if (rawInput === 'All') {
+      return {
+        suggestedValue: ALL_DEPARTMENTS_SENTINEL,
+        matchType: 'exact',
+        reason: 'Exact match',
+        confidence: 1,
+      };
+    }
+    const normTrimmed = stripPunctuation(trimmed);
+    const allSynonyms = [
+      'all',
+      'all departments',
+      'all department',
+      'all dept',
+      'all depts',
+      'every department',
+      'all locations',
+      'alle',
+      'alle afdelinger',
+      'alla avdelningar',
+      'alle abteilungen',
+    ];
+    if (allSynonyms.includes(normTrimmed)) {
+      return {
+        suggestedValue: ALL_DEPARTMENTS_SENTINEL,
+        matchType: 'auto',
+        reason:
+          trimmed.toLowerCase() === 'all'
+            ? hasOuterSpaces
+              ? 'Leading/trailing spaces or capitalization'
+              : 'Capitalization difference'
+            : 'Matched to "All" departments',
+        confidence: 0.99,
+      };
+    }
+    // Check close typo for "All" or "All departments"
+    if (
+      damerauLevenshtein(normTrimmed, 'all departments') <= 2 ||
+      (normTrimmed.length >= 3 && damerauLevenshtein(normTrimmed, 'all') === 1 && ['al', 'alll', 'aal'].includes(normTrimmed))
+    ) {
+      return {
+        suggestedValue: ALL_DEPARTMENTS_SENTINEL,
+        matchType: 'auto',
+        reason: 'Likely misspelling of "All"',
+        confidence: 0.88,
+      };
+    }
+  }
+
+  // 1. Exact character-for-character match
+  const exact = candidates.find((c) => c === rawInput);
+  if (exact) {
+    return { suggestedValue: exact, matchType: 'exact', reason: 'Exact match', confidence: 1 };
+  }
+
+  // 2. Leading/trailing or extra whitespace match (exact same letters & casing once trimmed/collapsed)
+  const collapsedRaw = rawInput.replace(/\s+/g, ' ').trim();
+  const spaceMatch = candidates.find((c) => c.replace(/\s+/g, ' ').trim() === collapsedRaw);
+  if (spaceMatch) {
+    return {
+      suggestedValue: spaceMatch,
+      matchType: 'auto',
+      reason: hasOuterSpaces ? 'Leading/trailing spaces' : 'Extra internal spaces',
+      confidence: 0.99,
+    };
+  }
+
+  // 3. Case / diacritic / unicode normalization match
+  const normInput = normalizeText(trimmed);
+  const caseMatch = candidates.find((c) => normalizeText(c) === normInput);
+  if (caseMatch) {
+    return {
+      suggestedValue: caseMatch,
+      matchType: 'auto',
+      reason: hasOuterSpaces
+        ? 'Leading/trailing spaces & capitalization'
+        : 'Capitalization / accent difference',
+      confidence: 0.98,
+    };
+  }
+
+  // 4. Punctuation / hyphen / spacing stripped match
+  const punctInput = stripPunctuation(trimmed);
+  const punctMatch = candidates.find((c) => stripPunctuation(c) === punctInput);
+  if (punctMatch) {
+    return {
+      suggestedValue: punctMatch,
+      matchType: 'auto',
+      reason: 'Punctuation / spacing difference',
+      confidence: 0.96,
+    };
+  }
+
+  // 5. Abbreviation-expanded exact match (e.g. "HR mgr" -> "HR manager")
+  const expandedInput = expandCommonAbbreviations(trimmed);
+  const abbrMatch = candidates.find((c) => expandCommonAbbreviations(c) === expandedInput);
+  if (abbrMatch) {
+    return {
+      suggestedValue: abbrMatch,
+      matchType: 'auto',
+      reason: 'Abbreviation / shorthand match',
+      confidence: 0.94,
+    };
+  }
+
+  // 6. Fuzzy similarity (Damerau-Levenshtein + token-level matching for misspellings)
+  let bestCandidate = '';
+  let bestScore = 0;
+
+  const inputNoSpace = expandedInput.replace(/ /g, '');
+  const inputTokens = expandedInput.split(' ').filter(Boolean);
+
+  for (const cand of candidates) {
+    const expandedCand = expandCommonAbbreviations(cand);
+    const candNoSpace = expandedCand.replace(/ /g, '');
+    const candTokens = expandedCand.split(' ').filter(Boolean);
+
+    const maxLen = Math.max(expandedInput.length, expandedCand.length);
+    const charSim =
+      maxLen > 0 ? 1 - damerauLevenshtein(expandedInput, expandedCand) / maxLen : 0;
+
+    const maxNoSpace = Math.max(inputNoSpace.length, candNoSpace.length);
+    const noSpaceSim =
+      maxNoSpace > 0 ? 1 - damerauLevenshtein(inputNoSpace, candNoSpace) / maxNoSpace : 0;
+
+    // Bidirectional token similarity (handles word order swaps and per-word typos)
+    let tokenSim = 0;
+    if (inputTokens.length > 0 && candTokens.length > 0) {
+      const forward =
+        inputTokens.reduce((sum, t1) => {
+          let bestT = 0;
+          for (const t2 of candTokens) {
+            const d = damerauLevenshtein(t1, t2);
+            const s = 1 - d / Math.max(t1.length, t2.length);
+            if (s > bestT) bestT = s;
+          }
+          return sum + bestT;
+        }, 0) / inputTokens.length;
+
+      const backward =
+        candTokens.reduce((sum, t2) => {
+          let bestT = 0;
+          for (const t1 of inputTokens) {
+            const d = damerauLevenshtein(t1, t2);
+            const s = 1 - d / Math.max(t1.length, t2.length);
+            if (s > bestT) bestT = s;
+          }
+          return sum + bestT;
+        }, 0) / candTokens.length;
+
+      tokenSim = (forward + backward) / 2;
+    }
+
+    // Small containment boost when input is a substantial prefix/substring of candidate
+    let containBonus = 0;
+    if (
+      inputNoSpace.length >= 4 &&
+      (candNoSpace.includes(inputNoSpace) || inputNoSpace.includes(candNoSpace))
+    ) {
+      const ratio =
+        Math.min(inputNoSpace.length, candNoSpace.length) /
+        Math.max(inputNoSpace.length, candNoSpace.length);
+      containBonus = ratio * 0.82;
+    }
+
+    const combined = Math.max(charSim, noSpaceSim * 0.98, tokenSim * 0.95, containBonus);
+    if (combined > bestScore) {
+      bestScore = combined;
+      bestCandidate = cand;
+    }
+  }
+
+  if (bestCandidate && bestScore >= 0.62) {
+    return {
+      suggestedValue: bestCandidate,
+      matchType: 'auto',
+      reason: hasOuterSpaces
+        ? 'Leading/trailing spaces & likely misspelling'
+        : 'Likely misspelling / similar name',
+      confidence: Number(bestScore.toFixed(2)),
+    };
+  }
+
+  return {
+    suggestedValue: '',
+    matchType: 'none',
+    reason: 'No close match found in Planday',
+    confidence: Number(bestScore.toFixed(2)),
+  };
+}
+
+export function splitRawDepartmentTokens(rawCell: string): string[] {
+  if (!rawCell || !rawCell.trim()) return [];
+  const parts = rawCell.split(/[;,]/);
+  if (parts.length === 1) {
+    // Preserve exact leading/trailing spaces on single value so trailing space check works
+    return [parts[0]];
+  }
+  return parts
+    .map((part, idx) => {
+      // Strip a single standard separator space right after semicolon/comma (e.g. "Dept A; Dept B")
+      const normalizedSep = idx > 0 && part.startsWith(' ') ? part.slice(1) : part;
+      return normalizedSep;
+    })
+    .filter((p) => p.trim() !== '');
+}
+
+export function analyzeUploadedValuesForMapping(
+  rows: Record<string, any>[],
+  empMap: Map<number, number | null>,
+  colMap: {
+    accessLevelCol: string;
+    departmentsScopeCol: string;
+    removeFlagCol: string;
+  },
+  mode: OperationMode,
+  defs: DefinitionCollection
+): ValueMappingAnalysis {
+  const sgNames = defs.securityGroups.map((sg) => sg.name);
+  const deptNames = defs.departments.map((d) => d.name);
+
+  const accessLevelStats = new Map<string, { count: number; sampleRows: number[] }>();
+  const deptStats = new Map<string, { count: number; sampleRows: number[] }>();
+
+  rows.forEach((row, idx) => {
+    // Only inspect rows mapped to an employee
+    if (!empMap.get(idx)) return;
+    const rowNum = Number(row.__originalRowNumber__ || idx + 2);
+    const rawMap: Record<string, string> = row.__raw__ || {};
+
+    if (mode === 'remove' && colMap.removeFlagCol) {
+      if (!isMarkedX(row[colMap.removeFlagCol])) return;
+    }
+
+    if (colMap.accessLevelCol) {
+      const rawAL =
+        rawMap[colMap.accessLevelCol] !== undefined
+          ? rawMap[colMap.accessLevelCol]
+          : String(row[colMap.accessLevelCol] ?? '');
+      if (rawAL.trim() !== '') {
+        const entry = accessLevelStats.get(rawAL) || { count: 0, sampleRows: [] };
+        entry.count++;
+        if (entry.sampleRows.length < 4) entry.sampleRows.push(rowNum);
+        accessLevelStats.set(rawAL, entry);
+      }
+    }
+
+    if (mode === 'assign' && colMap.departmentsScopeCol) {
+      const rawScope =
+        rawMap[colMap.departmentsScopeCol] !== undefined
+          ? rawMap[colMap.departmentsScopeCol]
+          : String(row[colMap.departmentsScopeCol] ?? '');
+      if (rawScope.trim() !== '') {
+        const tokens = splitRawDepartmentTokens(rawScope);
+        for (const tok of tokens) {
+          const entry = deptStats.get(tok) || { count: 0, sampleRows: [] };
+          entry.count++;
+          if (entry.sampleRows.length < 4) entry.sampleRows.push(rowNum);
+          deptStats.set(tok, entry);
+        }
+      }
+    }
+  });
+
+  const buildEntries = (
+    statsMap: Map<string, { count: number; sampleRows: number[] }>,
+    candidates: string[],
+    allowAllSentinel: boolean
+  ): ValueMappingEntry[] => {
+    const entries: ValueMappingEntry[] = [];
+    statsMap.forEach((stat, rawValue) => {
+      const match = findBestFuzzyCandidate(rawValue, candidates, allowAllSentinel);
+      entries.push({
+        rawValue,
+        hasOuterSpaces: rawValue !== rawValue.trim(),
+        rowCount: stat.count,
+        sampleRows: stat.sampleRows,
+        suggestedValue: match.suggestedValue,
+        matchType: match.matchType,
+        reason: match.reason,
+        confidence: match.confidence,
+      });
+    });
+
+    // Sort: unmapped first, then auto-suggested, then exact matches
+    const order = { none: 0, auto: 1, exact: 2 };
+    return entries.sort(
+      (a, b) => order[a.matchType] - order[b.matchType] || a.rawValue.localeCompare(b.rawValue)
+    );
+  };
+
+  const accessLevelEntries = buildEntries(accessLevelStats, sgNames, false);
+  const departmentEntries =
+    mode === 'assign' ? buildEntries(deptStats, deptNames, true) : [];
+
+  const hasNonExactAccessLevels = accessLevelEntries.some((e) => e.matchType !== 'exact');
+  const hasNonExactDepartments = departmentEntries.some((e) => e.matchType !== 'exact');
+
+  return {
+    accessLevelEntries,
+    departmentEntries,
+    hasNonExactAccessLevels,
+    hasNonExactDepartments,
+    needsReview: hasNonExactAccessLevels || hasNonExactDepartments,
   };
 }
 

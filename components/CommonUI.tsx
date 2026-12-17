@@ -282,7 +282,7 @@ export const SearchableSelect: React.FC<{
   value: string;
   onChange: (val: string) => void;
   placeholder?: string;
-  matchStatus?: 'auto' | 'manual' | 'none';
+  matchStatus?: 'auto' | 'manual' | 'exact' | 'error' | 'none';
   disabled?: boolean;
   usePortal?: boolean;
   allowClear?: boolean;
@@ -398,12 +398,18 @@ export const SearchableSelect: React.FC<{
   if (isOpen) {
     borderClass = 'ring-2 ring-blue-100 border-blue-400';
   } else if (matchStatus === 'auto') {
-    borderClass = 'border-amber-400 hover:border-amber-500';
-    bgClass = 'bg-amber-50';
-    icon = <span className="text-amber-600" title="Auto-mapped">✨</span>;
+    borderClass = 'border-yellow-400 hover:border-yellow-500';
+    bgClass = 'bg-yellow-50';
+    icon = <span className="text-yellow-600" title="Auto-suggested match">✨</span>;
   } else if (matchStatus === 'manual') {
     borderClass = 'border-blue-400 hover:border-blue-500';
     bgClass = 'bg-blue-50';
+  } else if (matchStatus === 'exact') {
+    borderClass = 'border-green-300 hover:border-green-400';
+    bgClass = 'bg-green-50/60';
+  } else if (matchStatus === 'error') {
+    borderClass = 'border-red-300 hover:border-red-400';
+    bgClass = 'bg-red-50/40';
   }
 
   const menuContent = (
